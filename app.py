@@ -307,6 +307,14 @@ def grafico_flujo():
         height=360, title=alt.Title("Flujo neto (barras) y acumulado (línea gris), $ M"))
 
 
+def pie_de_pagina():
+    st.divider()
+    st.markdown(
+        "<div style='text-align:center;color:#666666;font-size:0.9rem;padding:0.5rem 0 1rem'>"
+        "Modelo y app armados y diseñados por <b>Mg. Germán Ariel Fuentes</b></div>",
+        unsafe_allow_html=True)
+
+
 # ----------------------------------------------------------------------------
 # Pestañas
 # ----------------------------------------------------------------------------
@@ -546,18 +554,6 @@ def evaluar(kw: dict, factor_tarifa: np.ndarray, tarifa: float):
     return calcular(P, n=n, tarifa=tarifa * factor_tarifa, **kw)
 
 
-def submuestra(kw: dict, factor_tarifa: np.ndarray, m: int):
-    """Primeros m escenarios (para acelerar la búsqueda de tarifa)."""
-    n = len(factor_tarifa)
-    if m >= n:
-        return kw, factor_tarifa
-    out = {}
-    for k, v in kw.items():
-        a = np.asarray(v)
-        out[k] = a[:m] if (a.ndim >= 1 and a.shape[0] == n) else v
-    return out, factor_tarifa[:m]
-
-
 def salidas_df(r) -> pd.DataFrame:
     return pd.DataFrame({
         "VAN/VAE": r["van_vae"], "VAN ($ M)": r["van"] / 1e6, "TIR": r["tir"],
@@ -747,17 +743,17 @@ with tab_mc:
             kw, ftar, entradas = sortear(tabla_ed, int(n_sims), int(semilla), float(vol))
             r_mc = evaluar(kw, ftar, CAMBIOS["tarifa"])
             st.session_state["mc"] = dict(
-                kw=kw, ftar=ftar, entradas=entradas, salidas=salidas_df(r_mc),
+                entradas=entradas, salidas=salidas_df(r_mc),
                 acumulado=r_mc["acumulado"][:, :T_VIS] / 1e6, n=int(n_sims), semilla=int(semilla), vol=float(vol),
                 tabla=tabla_ed.copy(), firma=firma_base(), tarifa=CAMBIOS["tarifa"],
                 base={k: float(R[k][0]) for k in ("tir", "tirm", "van", "van_vae", "payback")})
             st.session_state.pop("mc_excel", None)
-            st.session_state.pop("tarifa_conf", None)
             st.session_state.pop("umbral", None)
 
     mc = st.session_state.get("mc")
     if mc is None:
         st.info("Configurá las variables y presioná **Correr simulación**.")
+        pie_de_pagina()
         st.stop()
     if mc["firma"] != firma_base():
         st.warning("Cambiaste supuestos en la barra lateral después de simular. "
@@ -843,66 +839,6 @@ with tab_mc:
         n_int = st.number_input("Cantidad de intervalos", 5, 60, 20, step=1)
         st.dataframe(tabla_frecuencias(S, nombre, int(n_int)), hide_index=True, width="stretch")
 
-    # ---------- Tarifa necesaria con incertidumbre ----------
-    st.markdown("### 💲 Tarifa necesaria con incertidumbre")
-    st.markdown("Busca la tarifa para que el indicador alcance el objetivo **con el nivel de confianza elegido**, "
-                "usando los mismos escenarios sorteados. Se compara con la tarifa que alcanza el objetivo "
-                "en el caso base (sin incertidumbre).")
-    t1, t2, t3, t4 = st.columns([1.2, 1, 1.2, 1.2], vertical_alignment="bottom")
-    OBJ_DEF = {"VAN/VAE": 12.0, "TIR": 20.0, "VAN": 0.0}
-    if "obj_tar" not in st.session_state:
-        st.session_state["obj_tar"] = OBJ_DEF["VAN/VAE"]
-    ind_t = t1.selectbox("Indicador objetivo", ["VAN/VAE", "TIR", "VAN"], key="ind_tar",
-                         on_change=lambda: st.session_state.update(obj_tar=OBJ_DEF[st.session_state["ind_tar"]]))
-    obj_t = t2.number_input(f"Objetivo ({RESULTADOS[ind_t][2]})", step=0.5 if ind_t != "VAN" else 1000.0,
-                            key="obj_tar")
-    conf_t = t3.slider("Confianza requerida", 50, 99, 75, format="%d %%", key="conf_tar")
-    if t4.button("Calcular tarifa", type="primary", width="stretch", key="btn_tar_conf"):
-        with st.spinner("Buscando tarifa…"):
-            col_t, esc_t, *_ = RESULTADOS[ind_t]
-            kw_s, ft_s = submuestra(mc["kw"], mc["ftar"], 10000)
-
-            def f_conf(tar):
-                r = evaluar(kw_s, ft_s, tar)
-                v = salidas_df(r)[col_t].to_numpy(dtype=float) * esc_t
-                v = np.where(np.isfinite(v), v, -1e12)
-                return np.percentile(v, 100 - conf_t) - obj_t
-
-            lo, hi = 100.0, 100_000.0
-            if f_conf(lo) > 0 or f_conf(hi) < 0:
-                st.session_state["tarifa_conf"] = None
-            else:
-                for _ in range(60):
-                    mid = (lo + hi) / 2
-                    if f_conf(mid) < 0:
-                        lo = mid
-                    else:
-                        hi = mid
-                obj_modelo = obj_t * 1e6 if ind_t == "VAN" else obj_t / 100
-                t_det = buscar_tarifa(P, RESULTADOS[ind_t][5], obj_modelo,
-                                      **{k: v for k, v in CAMBIOS.items() if k != "tarifa"})
-                r_fin = salidas_df(evaluar(mc["kw"], mc["ftar"], hi))
-                st.session_state["tarifa_conf"] = dict(
-                    tarifa=hi, det=t_det, ind=ind_t, obj=obj_t, conf=conf_t,
-                    van_medio=r_fin["VAN ($ M)"].mean(), vae_medio=r_fin["VAN/VAE"].mean() * 100,
-                    p=(valores_para_probabilidad(r_fin, ind_t) >= obj_t - 1e-9).mean())
-    tc = st.session_state.get("tarifa_conf")
-    if tc is None and "tarifa_conf" in st.session_state:
-        st.warning("No hay tarifa entre $100 y $100.000 que alcance ese objetivo con esa confianza.")
-    elif tc:
-        k1, k2, k3, k4 = st.columns(4)
-        k1.metric(f"Tarifa para {tc['ind']} ≥ {fmt_val(tc['obj'], tc['ind'])} con {tc['conf']} % de confianza",
-                  f"$ {_ar(tc['tarifa'], 2)}")
-        if tc["det"]:
-            k2.metric("Tarifa en el caso base (sin incertidumbre)", f"$ {_ar(tc['det'], 2)}",
-                      delta=f"{_ar((tc['tarifa'] / tc['det'] - 1) * 100, 1)} % más con incertidumbre",
-                      delta_color="off")
-        k3.metric("VAN medio con esa tarifa", fmt_val(tc["van_medio"], "VAN"))
-        k4.metric("VAN/VAE medio con esa tarifa", fmt_val(tc["vae_medio"], "VAN/VAE"))
-        if st.button("Usar esta tarifa en la barra lateral"):
-            st.session_state["_tarifa_pendiente"] = round(tc["tarifa"], 4)
-            st.rerun()
-
     # ---------- Otros gráficos ----------
     st.markdown("### 📊 Más resultados")
     g3, g4 = st.columns(2)
@@ -971,6 +907,4 @@ with tab_mc:
     st.download_button("⬇️ Descargar simulaciones (Excel)", st.session_state["mc_excel"],
                        file_name="PEF_montecarlo.xlsx")
 
-st.divider()
-st.caption("Modelo replicado del Excel PEF_011_12 · Montos en pesos nominales con IVA · "
-           "Monte Carlo con variables independientes.")
+pie_de_pagina()
