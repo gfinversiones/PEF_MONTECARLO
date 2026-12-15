@@ -446,6 +446,9 @@ with tab_tornado:
 
 # ---------------------------- Monte Carlo ----------------------------
 DISTRIBUCIONES = ["Triangular", "PERT", "Normal", "Uniforme"]
+SEMILLA = 42            # sorteo fijo: los resultados se repiten exactamente
+TAMANIO_LOTE = 20_000   # escenarios que se calculan por vez (para no agotar la memoria)
+FILAS_EXCEL = 50_000    # escenarios que se exportan a Excel
 # Variables cuyo valor se carga directo (no como desvío)
 ABSOLUTAS = {"crecimiento": "crecimiento", "tna": "tna"}
 
@@ -646,14 +649,19 @@ def graficos_analisis(S, nombre, base_val, umbral, valor_conf):
     reglas = alt.Chart(marcas).mark_rule(strokeWidth=2, strokeDash=[5, 3]).encode(
         x="x:Q", color=alt.Color("Referencia:N", scale=esc_ref, legend=alt.Legend(orient="bottom", title=None)),
         tooltip=["Referencia", alt.Tooltip("x:Q", format=fmt, title=eje)])
+    cuentas, bordes = np.histogram(v, bins=40, range=(dom[0], dom[1]) if dom[1] > dom[0] else None)
+    dfh = pd.DataFrame({"desde": bordes[:-1], "hasta": bordes[1:], "Escenarios": cuentas,
+                        "Porcentaje": cuentas / len(S)})
     hist = (
-        alt.Chart(pd.DataFrame({"v": v}))
+        alt.Chart(dfh)
         .mark_bar(color=AZUL, stroke="white", strokeWidth=1)
-        .encode(x=alt.X("v:Q", bin=alt.Bin(maxbins=40, extent=dom), title=None,
-                        scale=alt.Scale(domain=dom), axis=alt.Axis(format=fmt)),
-                y=alt.Y("count():Q", title="Escenarios"),
-                tooltip=[alt.Tooltip("v:Q", bin=alt.Bin(maxbins=40, extent=dom), title=eje, format=fmt),
-                         alt.Tooltip("count():Q", title="Escenarios")])
+        .encode(x=alt.X("desde:Q", title=None, scale=alt.Scale(domain=dom), axis=alt.Axis(format=fmt)),
+                x2="hasta:Q",
+                y=alt.Y("Escenarios:Q", title="Escenarios", axis=alt.Axis(format=",.0f")),
+                tooltip=[alt.Tooltip("desde:Q", title="Desde", format=fmt),
+                         alt.Tooltip("hasta:Q", title="Hasta", format=fmt),
+                         alt.Tooltip("Escenarios:Q", format=",.0f"),
+                         alt.Tooltip("Porcentaje:Q", format=".2%")])
         .properties(height=230, title=f"Frecuencia de {nombre}")
     )
     vs = np.sort(v.to_numpy())
@@ -709,16 +717,13 @@ with tab_mc:
         st.success("Todas las variables activas tienen promedio igual al caso base: la media simulada "
                    "va a quedar muy cerca de los resultados del caso base.")
 
-    c1, c2, c3, c4 = st.columns([1.4, 1, 1.4, 1.2], vertical_alignment="bottom")
-    n_sims = c1.select_slider("Cantidad de simulaciones", options=[1000, 2000, 5000, 10000, 20000, 50000],
-                              value=5000)
-    semilla = c2.number_input("Semilla", min_value=0, value=42, step=1,
-                              help="Número de arranque del sorteo. Con el mismo número los resultados se "
-                                   "repiten exactamente. No es un dato del proyecto: dejalo en 42.")
-    vol = c3.number_input("Volatilidad año a año del crecimiento (desvío, p.p.)", min_value=0.0, value=0.0,
-                          step=0.25, help="0 = cada escenario crece todos los años lo que sorteó la tabla. "
-                                          "Con un valor mayor, cada año se mueve al azar alrededor de ese "
-                                          "crecimiento (años buenos y malos).")
+    c1, _, c4 = st.columns([2.2, 0.6, 1.2], vertical_alignment="bottom")
+    n_sims = c1.select_slider(
+        "Cantidad de escenarios", value=10_000,
+        options=[1_000, 5_000, 10_000, 50_000, 100_000, 500_000, 1_000_000],
+        format_func=lambda v: _ar(v),
+        help="Con 1.000.000 de escenarios la simulación puede tardar alrededor de un minuto.")
+    semilla, vol = SEMILLA, 0.0   # valores fijos (no se muestran)
     correr = c4.button("▶ Correr simulación", type="primary", width="stretch")
     b1, b2, _ = st.columns([1.3, 1.2, 3])
     if b1.button("🎯 Centrar en el caso base", disabled=not descentradas):
@@ -740,11 +745,24 @@ with tab_mc:
 
     if correr:
         with st.spinner("Simulando…"):
-            kw, ftar, entradas = sortear(tabla_ed, int(n_sims), int(semilla), float(vol))
-            r_mc = evaluar(kw, ftar, CAMBIOS["tarifa"])
+            n_tot = int(n_sims)
+            kw, ftar, entradas = sortear(tabla_ed, n_tot, int(semilla), float(vol))
+            partes_sal, partes_acu = [], []
+            barra = st.progress(0.0, text="Calculando escenarios…") if n_tot > TAMANIO_LOTE else None
+            for ini in range(0, n_tot, TAMANIO_LOTE):
+                fin = min(ini + TAMANIO_LOTE, n_tot)
+                kw_l = {k: (np.asarray(v)[ini:fin] if np.ndim(v) >= 1 and np.shape(v)[0] == n_tot else v)
+                        for k, v in kw.items()}
+                r_l = evaluar(kw_l, ftar[ini:fin], CAMBIOS["tarifa"])
+                partes_sal.append(salidas_df(r_l))
+                partes_acu.append((r_l["acumulado"][:, :T_VIS] / 1e6).astype(np.float32))
+                if barra:
+                    barra.progress(fin / n_tot, text=f"Calculando escenarios… {_ar(fin)} de {_ar(n_tot)}")
+            if barra:
+                barra.empty()
             st.session_state["mc"] = dict(
-                entradas=entradas, salidas=salidas_df(r_mc),
-                acumulado=r_mc["acumulado"][:, :T_VIS] / 1e6, n=int(n_sims), semilla=int(semilla), vol=float(vol),
+                entradas=entradas, salidas=pd.concat(partes_sal, ignore_index=True),
+                acumulado=np.vstack(partes_acu), n=n_tot, semilla=int(semilla), vol=float(vol),
                 tabla=tabla_ed.copy(), firma=firma_base(), tarifa=CAMBIOS["tarifa"],
                 base={k: float(R[k][0]) for k in ("tir", "tirm", "van", "van_vae", "payback")})
             st.session_state.pop("mc_excel", None)
@@ -897,14 +915,16 @@ with tab_mc:
 
     if "mc_excel" not in st.session_state:
         res_num = S.describe(percentiles=[.05, .1, .25, .5, .75, .9, .95]).T
-        sims = pd.concat([mc["entradas"], S], axis=1)
+        sims = pd.concat([mc["entradas"], S], axis=1).iloc[:FILAS_EXCEL]
         sims.index = pd.RangeIndex(1, len(sims) + 1, name="Escenario")
         sup = mc["tabla"].drop(columns=["clave"]).set_index("Variable")
-        extra = pd.DataFrame({"Valor": [mc["n"], mc["semilla"], mc["vol"], mc["tarifa"]]},
-                             index=["Simulaciones", "Semilla", "Volatilidad crecimiento (p.p.)", "Tarifa"])
+        extra = pd.DataFrame({"Valor": [mc["n"], mc["tarifa"]]}, index=["Escenarios simulados", "Tarifa"])
         st.session_state["mc_excel"] = a_excel({"Resumen": res_num, "Supuestos MC": sup,
                                                 "Parámetros": extra, "Simulaciones": sims})
     st.download_button("⬇️ Descargar simulaciones (Excel)", st.session_state["mc_excel"],
                        file_name="PEF_montecarlo.xlsx")
+    if mc["n"] > FILAS_EXCEL:
+        st.caption(f"El Excel trae el resumen de los {_ar(mc['n'])} escenarios y el detalle de los primeros "
+                   f"{_ar(FILAS_EXCEL)} (un archivo con todos sería demasiado pesado para abrir).")
 
 pie_de_pagina()
