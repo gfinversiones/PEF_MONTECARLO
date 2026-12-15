@@ -437,24 +437,54 @@ with tab_tornado:
 
 
 # ---------------------------- Monte Carlo ----------------------------
-VARIABLES_MC = [
-    # clave, nombre, unidad, activa, distribución, mín, más probable, máx
-    ("transito", "Tránsito base (UTEQUIS)", "% sobre base", True, "Triangular", -15.0, 0.0, 10.0),
-    ("crecimiento", "Crecimiento anual del tránsito", "± p.p.", True, "Triangular", -2.0, 0.0, 1.5),
-    ("captacion", "Captación peajes nuevos (años 2-5)", "% sobre base", False, "PERT", -15.0, 0.0, 5.0),
-    ("tarifa", "Tarifa real (atraso tarifario)", "% sobre base", False, "Triangular", -20.0, -5.0, 0.0),
-    ("obras", "Sobrecosto de obras", "% adicional", True, "Triangular", -5.0, 0.0, 25.0),
-    ("repav", "Sobrecosto de repavimentación", "% adicional", True, "Triangular", -5.0, 0.0, 20.0),
-    ("opex", "Variación del OPEX (todos los rubros)", "% adicional", True, "Triangular", -5.0, 0.0, 15.0),
-    ("tna", "Tasa del crédito (TNA)", "± p.p.", False, "Uniforme", -1.0, 0.0, 3.0),
-]
 DISTRIBUCIONES = ["Triangular", "PERT", "Normal", "Uniforme"]
+# Variables cuyo valor se carga directo (no como desvío)
+ABSOLUTAS = {"crecimiento": "crecimiento", "tna": "tna"}
+
+
+def variables_mc_defecto() -> list[tuple]:
+    g = CAMBIOS["crecimiento"] * 100
+    t = CAMBIOS["tna"] * 100
+    return [
+        # clave, nombre, unidad, activa, distribución, mín, más probable, máx
+        ("transito", "Tránsito base (UTEQUIS)", "% de desvío s/ base", True, "Triangular", -10.0, 0.0, 10.0),
+        ("crecimiento", "Crecimiento anual del tránsito", "% anual (valor directo)", True, "Triangular",
+         round(g - 1, 2), round(g, 2), round(g + 1, 2)),
+        ("captacion", "Captación peajes nuevos (años 2-5)", "% de desvío s/ base", False, "PERT", -10.0, 0.0, 10.0),
+        ("tarifa", "Tarifa real (atraso tarifario)", "% de desvío s/ base", False, "Triangular", -20.0, -5.0, 0.0),
+        ("obras", "Sobrecosto de obras", "% de desvío s/ base", True, "Triangular", -15.0, 0.0, 15.0),
+        ("repav", "Sobrecosto de repavimentación", "% de desvío s/ base", True, "Triangular", -10.0, 0.0, 10.0),
+        ("opex", "Variación del OPEX (todos los rubros)", "% de desvío s/ base", True, "Triangular", -10.0, 0.0, 10.0),
+        ("tna", "Tasa del crédito (TNA)", "% TNA (valor directo)", False, "Uniforme",
+         round(max(t - 1, 0), 2), round(t, 2), round(t + 1, 2)),
+    ]
 
 
 def tabla_mc_defecto() -> pd.DataFrame:
     return pd.DataFrame(
         [{"clave": c, "Variable": n, "Unidad": u, "Activa": a, "Distribución": d,
-          "Mínimo": lo, "Más probable": mo, "Máximo": hi} for c, n, u, a, d, lo, mo, hi in VARIABLES_MC])
+          "Mínimo": lo, "Más probable": mo, "Máximo": hi}
+         for c, n, u, a, d, lo, mo, hi in variables_mc_defecto()])
+
+
+def valor_base_tabla(clave: str) -> float:
+    """Valor del caso base (barra lateral) en las unidades de la tabla."""
+    if clave == "crecimiento":
+        return CAMBIOS["crecimiento"] * 100
+    if clave == "tna":
+        return CAMBIOS["tna"] * 100
+    return 0.0
+
+
+def media_distribucion(dist, lo, mo, hi) -> float:
+    lo, mo, hi = float(lo), float(mo), float(hi)
+    if dist == "Triangular":
+        return (lo + mo + hi) / 3
+    if dist == "PERT":
+        return (lo + 4 * mo + hi) / 6
+    if dist == "Normal":
+        return mo
+    return (lo + hi) / 2
 
 
 def muestrear(rng, dist, lo, mo, hi, n):
@@ -475,26 +505,28 @@ def muestrear(rng, dist, lo, mo, hi, n):
     return rng.uniform(lo, hi, n)
 
 
-def correr_mc(tabla: pd.DataFrame, n: int, semilla: int, vol_pp: float) -> dict:
+def sortear(tabla: pd.DataFrame, n: int, semilla: int, vol_pp: float):
+    """Sortea los escenarios. Devuelve (argumentos para calcular, factor de tarifa, muestras)."""
     rng = np.random.default_rng(semilla)
     C = CAMBIOS
-    kw = dict(C)
+    kw = {k: v for k, v in C.items() if k != "tarifa"}
+    factor_tarifa = np.ones(n)
     muestras = {}
     for _, f in tabla.iterrows():
         if not bool(f["Activa"]):
             continue
         x = muestrear(rng, f["Distribución"], f["Mínimo"], f["Más probable"], f["Máximo"], n)
-        muestras[f"{f['Variable']} ({f['Unidad']})"] = x
+        muestras[f["Variable"]] = x
         c = f["clave"]
         if c == "transito":
             kw["factor_transito"] = 1 + x / 100
         elif c == "crecimiento":
-            kw["crecimiento"] = C["crecimiento"] + x / 100
+            kw["crecimiento"] = x / 100
         elif c == "captacion":
             for k in ("np_anio2", "np_anio3", "np_anio4", "np_anio5"):
                 kw[k] = C[k] * (1 + x / 100)
         elif c == "tarifa":
-            kw["tarifa"] = C["tarifa"] * (1 + x / 100)
+            factor_tarifa = 1 + x / 100
         elif c == "obras":
             kw["sens_obras"] = C["sens_obras"] + x / 100
         elif c == "repav":
@@ -503,220 +535,441 @@ def correr_mc(tabla: pd.DataFrame, n: int, semilla: int, vol_pp: float) -> dict:
             for k in ("sens_cym", "sens_atencion", "sens_admin", "sens_explotacion"):
                 kw[k] = C[k] + x / 100
         elif c == "tna":
-            kw["tna"] = np.maximum(C["tna"] + x / 100, 0)
+            kw["tna"] = np.maximum(x / 100, 0)
     if vol_pp > 0:
         kw["shock_crecimiento"] = rng.normal(0, vol_pp / 100, (n, ANIOS))
-    r = calcular(P, n=n, **kw)
-    salidas = pd.DataFrame({
-        "TIR": r["tir"], "TIR modificada": r["tirm"], "VAN ($ M)": r["van"] / 1e6,
-        "VAN/VAE": r["van_vae"], "Payback (año)": r["payback"]})
-    entradas = pd.DataFrame(muestras)
-    return dict(salidas=salidas, entradas=entradas, acumulado=r["acumulado"][:, :T_VIS] / 1e6,
-                n=n, semilla=semilla, vol=vol_pp, tabla=tabla.copy())
+    return kw, factor_tarifa, pd.DataFrame(muestras)
+
+
+def evaluar(kw: dict, factor_tarifa: np.ndarray, tarifa: float):
+    n = len(factor_tarifa)
+    return calcular(P, n=n, tarifa=tarifa * factor_tarifa, **kw)
+
+
+def submuestra(kw: dict, factor_tarifa: np.ndarray, m: int):
+    """Primeros m escenarios (para acelerar la búsqueda de tarifa)."""
+    n = len(factor_tarifa)
+    if m >= n:
+        return kw, factor_tarifa
+    out = {}
+    for k, v in kw.items():
+        a = np.asarray(v)
+        out[k] = a[:m] if (a.ndim >= 1 and a.shape[0] == n) else v
+    return out, factor_tarifa[:m]
+
+
+def salidas_df(r) -> pd.DataFrame:
+    return pd.DataFrame({
+        "VAN/VAE": r["van_vae"], "VAN ($ M)": r["van"] / 1e6, "TIR": r["tir"],
+        "TIR modificada": r["tirm"], "Payback (año)": r["payback"]})
 
 
 def firma_base() -> str:
     return hashlib.md5(repr(sorted(CAMBIOS.items())).encode()).hexdigest()
 
 
-def percentiles(s: pd.Series, ps=(5, 10, 25, 50, 75, 90, 95)):
-    v = s.dropna().to_numpy()
-    return {f"P{p}": (np.percentile(v, p) if len(v) else np.nan) for p in ps}
+# Resultado -> (columna, escala para mostrar, unidad, decimales, más alto es mejor, clave en R)
+RESULTADOS = {
+    "VAN/VAE": ("VAN/VAE", 100, "%", 2, True, "van_vae"),
+    "VAN": ("VAN ($ M)", 1, "$ M", 0, True, "van"),
+    "TIR": ("TIR", 100, "%", 2, True, "tir"),
+    "TIR modificada": ("TIR modificada", 100, "%", 2, True, "tirm"),
+    "Payback": ("Payback (año)", 1, "año", 0, False, "payback"),
+}
 
 
-def histograma(df: pd.DataFrame, col: str, titulo: str, fmt: str, base_val: float, escala: float, eje: str):
-    v = df[col].dropna() / escala
+def valores_para_probabilidad(S: pd.DataFrame, nombre: str) -> np.ndarray:
+    """Serie en unidades de pantalla; los escenarios sin valor cuentan como el peor caso."""
+    col, esc, _, _, mejor_alto, _ = RESULTADOS[nombre]
+    v = S[col].to_numpy(dtype=float) * esc
+    return np.where(np.isfinite(v), v, -np.inf if mejor_alto else np.inf)
+
+
+def fmt_val(v, nombre, dec=None) -> str:
+    _, _, unidad, d, _, _ = RESULTADOS[nombre]
+    d = d if dec is None else dec
+    if v is None or not np.isfinite(v):
+        return "—"
+    if unidad == "$ M":
+        return f"$ {_ar(v, d)} M"
+    if unidad == "%":
+        return f"{_ar(v, d)} %"
+    return _ar(v, d)
+
+
+def estadisticas(S: pd.DataFrame, nombre: str, base_val: float) -> pd.DataFrame:
+    col, esc, _, _, _, _ = RESULTADOS[nombre]
+    s = (S[col] * esc).replace([np.inf, -np.inf], np.nan)
+    v = s.dropna()
     if v.empty:
-        return None
-    p5, p50, p95 = np.percentile(v, [5, 50, 95])
+        return pd.DataFrame()
+    cuentas, bordes = np.histogram(v, bins=30)
+    i = int(cuentas.argmax())
+    moda = (bordes[i] + bordes[i + 1]) / 2
+    media = v.mean()
+    filas = [
+        ("Cuenta", _ar(len(s))), ("Errores (sin valor)", _ar(s.isna().sum())),
+        ("Mínimo", fmt_val(v.min(), nombre)), ("Máximo", fmt_val(v.max(), nombre)),
+        ("Rango", fmt_val(v.max() - v.min(), nombre)), ("Media", fmt_val(media, nombre)),
+        ("Caso base (determinístico)", fmt_val(base_val, nombre)),
+        ("Mediana", fmt_val(v.median(), nombre)), ("Moda (intervalo más frecuente)", fmt_val(moda, nombre)),
+        ("Desviación estándar", fmt_val(v.std(), nombre)), ("Varianza", _ar(v.var(), 2)),
+        ("Asimetría", _ar(v.skew(), 2)), ("Curtosis (exceso)", _ar(v.kurt(), 2)),
+        ("Coef. de variación", _ar(v.std() / abs(media), 2) if media else "—"),
+        ("Cuartil 1 (P25)", fmt_val(v.quantile(.25), nombre)),
+        ("Cuartil 3 (P75)", fmt_val(v.quantile(.75), nombre)),
+    ]
+    return pd.DataFrame(filas, columns=["Estadística", nombre]).set_index("Estadística")
+
+
+def tabla_frecuencias(S: pd.DataFrame, nombre: str, n_int: int) -> pd.DataFrame:
+    col, esc, _, _, _, _ = RESULTADOS[nombre]
+    v = (S[col] * esc).replace([np.inf, -np.inf], np.nan).dropna().to_numpy()
+    cuentas, bordes = np.histogram(v, bins=n_int)
+    total = len(S)
+    return pd.DataFrame({
+        "Desde": [fmt_val(b, nombre, 2) for b in bordes[:-1]],
+        "Hasta": [fmt_val(b, nombre, 2) for b in bordes[1:]],
+        "Frecuencia": cuentas,
+        "Frecuencia (%)": [f"{_ar(c / total * 100, 2)} %" for c in cuentas],
+        "Acumulado (%)": [f"{_ar(c / total * 100, 2)} %" for c in np.cumsum(cuentas)],
+    })
+
+
+def graficos_analisis(S, nombre, base_val, umbral, valor_conf):
+    col, esc, unidad, dec, _, _ = RESULTADOS[nombre]
+    v = (S[col] * esc).replace([np.inf, -np.inf], np.nan).dropna()
+    fmt = ",.0f" if unidad in ("$ M", "año") else ",.1f"
+    eje = f"{nombre} ({unidad})"
+    lo, hi = float(v.min()), float(v.max())
+    dom = [min(lo, umbral, base_val), max(hi, umbral, base_val)]
+    marcas = pd.DataFrame({
+        "x": [umbral, valor_conf, base_val],
+        "Referencia": ["Valor evaluado", "Valor con la confianza elegida", "Caso base"]})
+    esc_ref = alt.Scale(domain=list(marcas["Referencia"]), range=[ROJO, VIOLETA, GRIS])
+    reglas = alt.Chart(marcas).mark_rule(strokeWidth=2, strokeDash=[5, 3]).encode(
+        x="x:Q", color=alt.Color("Referencia:N", scale=esc_ref, legend=alt.Legend(orient="bottom", title=None)),
+        tooltip=["Referencia", alt.Tooltip("x:Q", format=fmt, title=eje)])
     hist = (
         alt.Chart(pd.DataFrame({"v": v}))
-        .mark_bar(color=AZUL, cornerRadiusTopLeft=2, cornerRadiusTopRight=2, stroke="white", strokeWidth=1)
-        .encode(x=alt.X("v:Q", bin=alt.Bin(maxbins=45), title=eje, axis=alt.Axis(format=fmt)),
+        .mark_bar(color=AZUL, stroke="white", strokeWidth=1)
+        .encode(x=alt.X("v:Q", bin=alt.Bin(maxbins=40, extent=dom), title=None,
+                        scale=alt.Scale(domain=dom), axis=alt.Axis(format=fmt)),
                 y=alt.Y("count():Q", title="Escenarios"),
-                tooltip=[alt.Tooltip("v:Q", bin=alt.Bin(maxbins=45), title=eje, format=fmt),
+                tooltip=[alt.Tooltip("v:Q", bin=alt.Bin(maxbins=40, extent=dom), title=eje, format=fmt),
                          alt.Tooltip("count():Q", title="Escenarios")])
+        .properties(height=230, title=f"Frecuencia de {nombre}")
     )
-    marcas = pd.DataFrame({"x": [p5, p50, p95, base_val / escala],
-                           "Referencia": ["P5", "P50 (mediana)", "P95", "Caso base"]})
-    reglas = (
-        alt.Chart(marcas).mark_rule(strokeWidth=2)
-        .encode(x="x:Q",
-                color=alt.Color("Referencia:N",
-                                scale=alt.Scale(domain=["P5", "P50 (mediana)", "P95", "Caso base"],
-                                                range=[NARANJA, VIOLETA, NARANJA, GRIS]),
-                                legend=alt.Legend(orient="bottom", title=None)),
-                strokeDash=alt.StrokeDash("Referencia:N",
-                                          scale=alt.Scale(domain=["P5", "P50 (mediana)", "P95", "Caso base"],
-                                                          range=[[6, 3], [1, 0], [6, 3], [2, 2]]),
-                                          legend=None),
-                tooltip=["Referencia", alt.Tooltip("x:Q", format=fmt, title=eje)])
+    vs = np.sort(v.to_numpy())
+    idx = np.linspace(0, len(vs) - 1, min(len(vs), 400)).astype(int)
+    cdf = pd.DataFrame({"x": vs[idx], "p": (idx + 1) / len(S)})
+    acum = (
+        alt.Chart(cdf).mark_line(color=NARANJA, strokeWidth=2)
+        .encode(x=alt.X("x:Q", title=eje, scale=alt.Scale(domain=dom), axis=alt.Axis(format=fmt)),
+                y=alt.Y("p:Q", title="Acumulado", axis=alt.Axis(format=".0%"), scale=alt.Scale(domain=[0, 1])),
+                tooltip=[alt.Tooltip("x:Q", format=fmt, title=eje),
+                         alt.Tooltip("p:Q", format=".1%", title="Prob. de ser ≤")])
+        .properties(height=170, title="Probabilidad acumulada")
     )
-    return (hist + reglas).properties(height=300, title=titulo)
+    return alt.vconcat(hist + reglas, acum + reglas).resolve_scale(color="shared")
 
 
 with tab_mc:
     st.markdown(
-        "La simulación sortea miles de escenarios combinando las variables inciertas de la tabla. "
-        "Los valores son **desvíos sobre el caso actual de la barra lateral**, que queda como centro. "
-        "En la distribución *Normal*, Mínimo y Máximo se toman como los percentiles 5 y 95.")
-    if "tabla_mc" not in st.session_state:
-        st.session_state["tabla_mc"] = tabla_mc_defecto()
+        "La simulación sortea miles de escenarios combinando las variables inciertas de la tabla y "
+        "calcula el modelo completo en cada uno. El **crecimiento** y la **TNA** se cargan como valor directo "
+        "(por ejemplo 1, 2 y 3 = 1 %, 2 % y 3 %); el resto, como **desvío porcentual sobre el caso base** "
+        "(0 = igual que en la barra lateral). En la distribución *Normal*, Mínimo y Máximo son los percentiles 5 y 95.")
+    if "tabla_mc_v2" not in st.session_state:
+        st.session_state["tabla_mc_v2"] = tabla_mc_defecto()
     tabla_ed = st.data_editor(
-        st.session_state["tabla_mc"], hide_index=True, width="stretch", key="editor_mc",
+        st.session_state["tabla_mc_v2"], hide_index=True, width="stretch", key="editor_mc_v2",
         disabled=["clave", "Variable", "Unidad"],
         column_order=["Activa", "Variable", "Unidad", "Distribución", "Mínimo", "Más probable", "Máximo"],
         column_config={
             "Activa": st.column_config.CheckboxColumn(width="small"),
             "Distribución": st.column_config.SelectboxColumn(options=DISTRIBUCIONES, required=True),
-            "Mínimo": st.column_config.NumberColumn(format="%.1f"),
-            "Más probable": st.column_config.NumberColumn(format="%.1f"),
-            "Máximo": st.column_config.NumberColumn(format="%.1f"),
+            "Mínimo": st.column_config.NumberColumn(format="%.2f"),
+            "Más probable": st.column_config.NumberColumn(format="%.2f"),
+            "Máximo": st.column_config.NumberColumn(format="%.2f"),
         })
+
+    # ¿Está centrada en el caso base?
+    descentradas = []
+    for _, f in tabla_ed[tabla_ed["Activa"]].iterrows():
+        base_t = valor_base_tabla(f["clave"])
+        media_t = media_distribucion(f["Distribución"], f["Mínimo"], f["Más probable"], f["Máximo"])
+        if abs(media_t - base_t) > 0.005:
+            descentradas.append((f["Variable"], base_t, media_t, f["Unidad"]))
+    if descentradas:
+        lineas = "\n".join(
+            f"- {v}: caso base **{_ar(b, 2)}**, promedio de la distribución **{_ar(m, 2)}** ({u})"
+            for v, b, m, u in descentradas)
+        st.info("**La simulación no está centrada en el caso base**, así que el promedio del VAN simulado "
+                f"no va a coincidir con el VAN del caso base:\n{lineas}\n\n"
+                "Si querés que la media coincida, usá *Centrar en el caso base*: corre cada distribución "
+                "(sin cambiar su forma ni su ancho) para que su promedio sea el valor del caso base.")
+    else:
+        st.success("Todas las variables activas tienen promedio igual al caso base: la media simulada "
+                   "va a quedar muy cerca de los resultados del caso base.")
+
     c1, c2, c3, c4 = st.columns([1.4, 1, 1.4, 1.2], vertical_alignment="bottom")
     n_sims = c1.select_slider("Cantidad de simulaciones", options=[1000, 2000, 5000, 10000, 20000, 50000],
                               value=5000)
     semilla = c2.number_input("Semilla", min_value=0, value=42, step=1,
-                              help="Con la misma semilla se repiten exactamente los resultados.")
-    vol = c3.number_input("Volatilidad año a año del crecimiento (desvío, p.p.)", min_value=0.0, value=1.0,
-                          step=0.25, help="Agrega un shock aleatorio independiente al crecimiento de cada año. "
-                                          "Poné 0 para usar un único crecimiento por escenario.")
+                              help="Número de arranque del sorteo. Con el mismo número los resultados se "
+                                   "repiten exactamente. No es un dato del proyecto: dejalo en 42.")
+    vol = c3.number_input("Volatilidad año a año del crecimiento (desvío, p.p.)", min_value=0.0, value=0.0,
+                          step=0.25, help="0 = cada escenario crece todos los años lo que sorteó la tabla. "
+                                          "Con un valor mayor, cada año se mueve al azar alrededor de ese "
+                                          "crecimiento (años buenos y malos).")
     correr = c4.button("▶ Correr simulación", type="primary", width="stretch")
-    c_reset, _ = st.columns([1, 4])
-    if c_reset.button("Restablecer tabla"):
-        st.session_state["tabla_mc"] = tabla_mc_defecto()
-        st.session_state.pop("editor_mc", None)
+    b1, b2, _ = st.columns([1.3, 1.2, 3])
+    if b1.button("🎯 Centrar en el caso base", disabled=not descentradas):
+        t = tabla_ed.copy()
+        for i, f in t.iterrows():
+            if not f["Activa"]:
+                continue
+            d = valor_base_tabla(f["clave"]) - media_distribucion(
+                f["Distribución"], f["Mínimo"], f["Más probable"], f["Máximo"])
+            for c in ("Mínimo", "Más probable", "Máximo"):
+                t.at[i, c] = round(float(f[c]) + d, 4)
+        st.session_state["tabla_mc_v2"] = t
+        st.session_state.pop("editor_mc_v2", None)
+        st.rerun()
+    if b2.button("Restablecer tabla"):
+        st.session_state["tabla_mc_v2"] = tabla_mc_defecto()
+        st.session_state.pop("editor_mc_v2", None)
         st.rerun()
 
     if correr:
         with st.spinner("Simulando…"):
-            res = correr_mc(tabla_ed, int(n_sims), int(semilla), float(vol))
-            res["firma"] = firma_base()
-            res["base"] = {k: float(R[k][0]) for k in ("tir", "tirm", "van", "van_vae", "payback")}
-            st.session_state["mc"] = res
+            kw, ftar, entradas = sortear(tabla_ed, int(n_sims), int(semilla), float(vol))
+            r_mc = evaluar(kw, ftar, CAMBIOS["tarifa"])
+            st.session_state["mc"] = dict(
+                kw=kw, ftar=ftar, entradas=entradas, salidas=salidas_df(r_mc),
+                acumulado=r_mc["acumulado"][:, :T_VIS] / 1e6, n=int(n_sims), semilla=int(semilla), vol=float(vol),
+                tabla=tabla_ed.copy(), firma=firma_base(), tarifa=CAMBIOS["tarifa"],
+                base={k: float(R[k][0]) for k in ("tir", "tirm", "van", "van_vae", "payback")})
             st.session_state.pop("mc_excel", None)
+            st.session_state.pop("tarifa_conf", None)
+            st.session_state.pop("umbral", None)
 
     mc = st.session_state.get("mc")
     if mc is None:
         st.info("Configurá las variables y presioná **Correr simulación**.")
+        st.stop()
+    if mc["firma"] != firma_base():
+        st.warning("Cambiaste supuestos en la barra lateral después de simular. "
+                   "Volvé a correr la simulación para actualizar los resultados.")
+
+    S = mc["salidas"]
+    b = mc["base"]
+    base_disp = {"VAN/VAE": b["van_vae"] * 100, "VAN": b["van"] / 1e6, "TIR": b["tir"] * 100,
+                 "TIR modificada": b["tirm"] * 100, "Payback": b["payback"]}
+
+    # ---------- Resumen ----------
+    st.subheader(f"Resultados · {_ar(mc['n'])} escenarios")
+    vv = valores_para_probabilidad(S, "VAN/VAE")
+    p_vae = (vv >= base_disp["VAN/VAE"] - 1e-9).mean()
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric(f"Prob. de que el VAN/VAE sea ≥ {fmt_val(base_disp['VAN/VAE'], 'VAN/VAE')}", fmt_pct(p_vae, 1),
+              help="Probabilidad de alcanzar o superar el VAN/VAE del caso base.")
+    m2.metric("Prob. de VAN negativo", fmt_pct((S["VAN ($ M)"] < 0).mean(), 1))
+    m3.metric("VAN medio", fmt_val(S["VAN ($ M)"].mean(), "VAN"),
+              delta=f"{_ar((S['VAN ($ M)'].mean() / base_disp['VAN'] - 1) * 100, 1)} % vs caso base"
+              if base_disp["VAN"] else None, delta_color="off")
+    m4.metric("VAN/VAE medio", fmt_val(S["VAN/VAE"].mean() * 100, "VAN/VAE"))
+
+    # ---------- Análisis de un resultado (como Simular) ----------
+    st.markdown("### 🔎 Análisis de un resultado")
+    a1, a2, a3 = st.columns([1.2, 1.2, 1.2])
+    def _umbral_defecto(nom):
+        v = base_disp[nom]
+        return float(round(v, 2)) if np.isfinite(v) else 0.0
+
+    def _al_cambiar_resultado():
+        st.session_state["umbral"] = _umbral_defecto(st.session_state["res_sel"])
+
+    if "res_sel" not in st.session_state:
+        st.session_state["res_sel"] = "VAN/VAE"
+    if "umbral" not in st.session_state:
+        st.session_state["umbral"] = _umbral_defecto(st.session_state["res_sel"])
+    nombre = a1.selectbox("Resultado", list(RESULTADOS.keys()), key="res_sel", on_change=_al_cambiar_resultado)
+    _, _, unidad, dec, mejor_alto, _ = RESULTADOS[nombre]
+    art = "la" if nombre.startswith("TIR") else "el"
+    paso = {"%": 0.5, "$ M": 1000.0, "año": 1.0}[unidad]
+    umbral = a2.number_input(f"Valor a evaluar ({unidad})", step=paso, key="umbral",
+                             help="Al elegir un resultado se completa con el valor del caso base.")
+    confianza = a3.slider("Nivel de confianza", 50, 99, 75, format="%d %%")
+
+    vals = valores_para_probabilidad(S, nombre)
+    if mejor_alto:
+        p_ok = (vals >= umbral - 1e-9).mean()
+        valor_conf = np.percentile(vals, 100 - confianza)
+        txt_ok = f"sea **mayor o igual** a {fmt_val(umbral, nombre)}"
+        txt_conf = (f"Con un **{confianza} % de confianza**, {art} {nombre} va a ser **de al menos "
+                    f"{fmt_val(valor_conf, nombre)}** (en el {confianza} % de los escenarios es igual o mayor).")
     else:
-        if mc["firma"] != firma_base():
-            st.warning("Cambiaste supuestos en la barra lateral después de simular. "
-                       "Volvé a correr la simulación para actualizar los resultados.")
-        S = mc["salidas"]
-        b = mc["base"]
-        tasa = CAMBIOS["tasa_descuento"]
-        p_van_neg = (S["VAN ($ M)"] < 0).mean()
-        tir_valida = S["TIR"].dropna()
-        p_tir_baja = (tir_valida < tasa).mean() if len(tir_valida) else np.nan
-        pt = percentiles(S["TIR"])
-        pv = percentiles(S["VAN ($ M)"])
-        st.markdown(f"**{_ar(mc['n'])} escenarios simulados** · semilla {mc['semilla']}")
-        m1, m2, m3, m4, m5 = st.columns(5)
-        m1.metric("TIR mediana (P50)", fmt_pct(pt["P50"]), help="Rango P5 – P95 debajo")
-        m1.caption(f"P5 {fmt_pct(pt['P5'])} · P95 {fmt_pct(pt['P95'])}")
-        m2.metric("VAN mediano (P50)", fmt_m(pv["P50"] * 1e6))
-        m2.caption(f"P5 {fmt_m(pv['P5'] * 1e6)} · P95 {fmt_m(pv['P95'] * 1e6)}")
-        m3.metric("Probabilidad VAN < 0", fmt_pct(p_van_neg, 1))
-        m4.metric(f"Prob. TIR < {fmt_pct(tasa, 1)}", fmt_pct(p_tir_baja, 1))
-        pb_med = np.nanmedian(S["Payback (año)"]) if S["Payback (año)"].notna().any() else np.nan
-        m5.metric("Payback mediano", f"Año {int(pb_med)}" if np.isfinite(pb_med) else "No recupera")
-        m5.caption((f"({ANIO0 + int(pb_med) - 1}) · " if np.isfinite(pb_med) else "") + f"No recupera en {fmt_pct(S['Payback (año)'].isna().mean(), 1)} de los escenarios")
+        p_ok = (vals <= umbral + 1e-9).mean()
+        valor_conf = np.percentile(vals, confianza)
+        txt_ok = f"ocurra **a más tardar en el año {fmt_val(umbral, nombre)}**"
+        txt_conf = (f"Con un **{confianza} % de confianza**, el payback ocurre **a más tardar en el año "
+                    f"{fmt_val(valor_conf, nombre)}**" if np.isfinite(valor_conf)
+                    else f"Con un {confianza} % de confianza **no se puede asegurar que el proyecto recupere "
+                         "la inversión** dentro del plazo.")
 
-        g1, g2 = st.columns(2)
-        h1 = histograma(S, "TIR", "Distribución de la TIR", ".1f", b["tir"], 0.01, "TIR (%)")
-        h2 = histograma(S, "VAN ($ M)", "Distribución del VAN ($ M)", ",.0f", b["van"] / 1e6, 1, "VAN ($ M)")
-        if h1 is not None:
-            g1.altair_chart(h1, width="stretch")
-        if h2 is not None:
-            g2.altair_chart(h2, width="stretch")
+    with st.container(border=True):
+        r1, r2 = st.columns(2)
+        r1.markdown(f"**Probabilidad de ocurrencia**  \nProbabilidad de que {art} {nombre} {txt_ok}:")
+        r1.markdown(f"<span style='font-size:2rem;font-weight:600'>{fmt_pct(p_ok, 1)}</span>  \n"
+                    f"y de que no lo alcance: **{fmt_pct(1 - p_ok, 1)}**", unsafe_allow_html=True)
+        r2.markdown(f"**Nivel de confianza**  \n{txt_conf}")
+        r2.caption("Es el mismo cálculo que el *Var (Value at Risk)* de Simular: el valor que se supera "
+                   f"con {confianza} % de probabilidad.")
 
-        g3, g4 = st.columns(2)
-        # Curva S del VAN
-        vs = np.sort(S["VAN ($ M)"].dropna().to_numpy())
-        idx = np.linspace(0, len(vs) - 1, min(len(vs), 400)).astype(int)
-        cdf = pd.DataFrame({"VAN ($ M)": vs[idx], "Probabilidad": (idx + 1) / len(vs)})
-        curva = (
-            alt.Chart(cdf, title="Probabilidad acumulada del VAN (curva S)")
-            .mark_line(color=AZUL, strokeWidth=2)
-            .encode(x=alt.X("VAN ($ M):Q", axis=alt.Axis(format=",.0f")),
-                    y=alt.Y("Probabilidad:Q", axis=alt.Axis(format=".0%"), title="Prob. de que el VAN sea ≤ x"),
-                    tooltip=[alt.Tooltip("VAN ($ M):Q", format=",.0f"),
-                             alt.Tooltip("Probabilidad:Q", format=".1%")])
+    g1, g2 = st.columns([2.2, 1])
+    vc = valor_conf if np.isfinite(valor_conf) else umbral
+    bd = base_disp[nombre] if np.isfinite(base_disp[nombre]) else umbral
+    g1.altair_chart(graficos_analisis(S, nombre, bd, umbral, vc), width="stretch")
+    est = estadisticas(S, nombre, base_disp[nombre])
+    g2.dataframe(est, width="stretch", height=600)
+    errores = S[RESULTADOS[nombre][0]].isna().sum()
+    if errores:
+        st.caption(f"{_ar(errores)} escenarios no tienen {nombre} (por ejemplo, la TIR no existe si el flujo "
+                   "nunca cambia de signo o el proyecto no recupera). En las probabilidades cuentan como "
+                   "resultado desfavorable; en las estadísticas se excluyen.")
+    with st.expander("Tabla de frecuencias por intervalo"):
+        n_int = st.number_input("Cantidad de intervalos", 5, 60, 20, step=1)
+        st.dataframe(tabla_frecuencias(S, nombre, int(n_int)), hide_index=True, width="stretch")
+
+    # ---------- Tarifa necesaria con incertidumbre ----------
+    st.markdown("### 💲 Tarifa necesaria con incertidumbre")
+    st.markdown("Busca la tarifa para que el indicador alcance el objetivo **con el nivel de confianza elegido**, "
+                "usando los mismos escenarios sorteados. Se compara con la tarifa que alcanza el objetivo "
+                "en el caso base (sin incertidumbre).")
+    t1, t2, t3, t4 = st.columns([1.2, 1, 1.2, 1.2], vertical_alignment="bottom")
+    OBJ_DEF = {"VAN/VAE": 12.0, "TIR": 20.0, "VAN": 0.0}
+    if "obj_tar" not in st.session_state:
+        st.session_state["obj_tar"] = OBJ_DEF["VAN/VAE"]
+    ind_t = t1.selectbox("Indicador objetivo", ["VAN/VAE", "TIR", "VAN"], key="ind_tar",
+                         on_change=lambda: st.session_state.update(obj_tar=OBJ_DEF[st.session_state["ind_tar"]]))
+    obj_t = t2.number_input(f"Objetivo ({RESULTADOS[ind_t][2]})", step=0.5 if ind_t != "VAN" else 1000.0,
+                            key="obj_tar")
+    conf_t = t3.slider("Confianza requerida", 50, 99, 75, format="%d %%", key="conf_tar")
+    if t4.button("Calcular tarifa", type="primary", width="stretch", key="btn_tar_conf"):
+        with st.spinner("Buscando tarifa…"):
+            col_t, esc_t, *_ = RESULTADOS[ind_t]
+            kw_s, ft_s = submuestra(mc["kw"], mc["ftar"], 10000)
+
+            def f_conf(tar):
+                r = evaluar(kw_s, ft_s, tar)
+                v = salidas_df(r)[col_t].to_numpy(dtype=float) * esc_t
+                v = np.where(np.isfinite(v), v, -1e12)
+                return np.percentile(v, 100 - conf_t) - obj_t
+
+            lo, hi = 100.0, 100_000.0
+            if f_conf(lo) > 0 or f_conf(hi) < 0:
+                st.session_state["tarifa_conf"] = None
+            else:
+                for _ in range(60):
+                    mid = (lo + hi) / 2
+                    if f_conf(mid) < 0:
+                        lo = mid
+                    else:
+                        hi = mid
+                obj_modelo = obj_t * 1e6 if ind_t == "VAN" else obj_t / 100
+                t_det = buscar_tarifa(P, RESULTADOS[ind_t][5], obj_modelo,
+                                      **{k: v for k, v in CAMBIOS.items() if k != "tarifa"})
+                r_fin = salidas_df(evaluar(mc["kw"], mc["ftar"], hi))
+                st.session_state["tarifa_conf"] = dict(
+                    tarifa=hi, det=t_det, ind=ind_t, obj=obj_t, conf=conf_t,
+                    van_medio=r_fin["VAN ($ M)"].mean(), vae_medio=r_fin["VAN/VAE"].mean() * 100,
+                    p=(valores_para_probabilidad(r_fin, ind_t) >= obj_t - 1e-9).mean())
+    tc = st.session_state.get("tarifa_conf")
+    if tc is None and "tarifa_conf" in st.session_state:
+        st.warning("No hay tarifa entre $100 y $100.000 que alcance ese objetivo con esa confianza.")
+    elif tc:
+        k1, k2, k3, k4 = st.columns(4)
+        k1.metric(f"Tarifa para {tc['ind']} ≥ {fmt_val(tc['obj'], tc['ind'])} con {tc['conf']} % de confianza",
+                  f"$ {_ar(tc['tarifa'], 2)}")
+        if tc["det"]:
+            k2.metric("Tarifa en el caso base (sin incertidumbre)", f"$ {_ar(tc['det'], 2)}",
+                      delta=f"{_ar((tc['tarifa'] / tc['det'] - 1) * 100, 1)} % más con incertidumbre",
+                      delta_color="off")
+        k3.metric("VAN medio con esa tarifa", fmt_val(tc["van_medio"], "VAN"))
+        k4.metric("VAN/VAE medio con esa tarifa", fmt_val(tc["vae_medio"], "VAN/VAE"))
+        if st.button("Usar esta tarifa en la barra lateral"):
+            st.session_state["_tarifa_pendiente"] = round(tc["tarifa"], 4)
+            st.rerun()
+
+    # ---------- Otros gráficos ----------
+    st.markdown("### 📊 Más resultados")
+    g3, g4 = st.columns(2)
+    acu = mc["acumulado"][:, :T_VIS]
+    q = np.percentile(acu, [5, 25, 50, 75, 95], axis=0)
+    anios_txt = [str(a) for a in ANIOS_VIS[:acu.shape[1]]]
+    fan = pd.DataFrame({"Año": anios_txt, "P5": q[0], "P25": q[1], "P50": q[2], "P75": q[3], "P95": q[4],
+                        "Caso base": R["acumulado"][0, :acu.shape[1]] / 1e6})
+    bf = alt.Chart(fan).encode(x=alt.X("Año:N", title=None, axis=alt.Axis(labelAngle=-45)))
+    tt = ["Año"] + [alt.Tooltip(c + ":Q", format=",.0f") for c in ("P5", "P25", "P50", "P75", "P95", "Caso base")]
+    banda90 = bf.mark_area(color=AZUL_CLARO, opacity=0.8).encode(
+        y=alt.Y("P5:Q", title="$ M", axis=alt.Axis(format=",.0f")), y2="P95:Q", tooltip=tt)
+    banda50 = bf.mark_area(color=AZUL_MEDIO, opacity=0.8).encode(y="P25:Q", y2="P75:Q", tooltip=tt)
+    med = bf.mark_line(color=AZUL, strokeWidth=2).encode(y="P50:Q", tooltip=tt)
+    basel = bf.mark_line(color=GRIS, strokeWidth=2, strokeDash=[4, 3]).encode(y="Caso base:Q", tooltip=tt)
+    g3.altair_chart((banda90 + banda50 + med + basel).properties(
+        height=300, title="Flujo acumulado ($ M): rango de escenarios"), width="stretch")
+    g3.caption("Línea azul: mediana · banda oscura: P25–P75 · banda clara: P5–P95 · línea gris punteada: caso base")
+
+    E = mc["entradas"]
+    if not E.empty:
+        vvan = S["VAN ($ M)"]
+        imp = pd.DataFrame({"Variable": E.columns,
+                            "Correlación con el VAN": [E[c].rank().corr(vvan.rank()) for c in E.columns]})
+        imp = imp.dropna().sort_values("Correlación con el VAN", key=np.abs, ascending=False)
+        imp["Efecto"] = np.where(imp["Correlación con el VAN"] >= 0, "Sube el VAN", "Baja el VAN")
+        ich = (
+            alt.Chart(imp, title="Variables que más explican la incertidumbre del VAN")
+            .mark_bar(cornerRadius=2)
+            .encode(y=alt.Y("Variable:N", sort=list(imp["Variable"]), title=None, axis=alt.Axis(labelLimit=260)),
+                    x=alt.X("Correlación con el VAN:Q", scale=alt.Scale(domain=[-1, 1]), axis=alt.Axis(format=".1f")),
+                    color=alt.Color("Efecto:N", scale=alt.Scale(domain=["Sube el VAN", "Baja el VAN"],
+                                                                 range=[AZUL, ROJO]),
+                                    legend=alt.Legend(orient="bottom", title=None)),
+                    tooltip=["Variable", alt.Tooltip("Correlación con el VAN:Q", format=".2f")])
+            .properties(height=alt.Step(34))
         )
-        cero_v = alt.Chart(pd.DataFrame({"x": [0]})).mark_rule(color=ROJO, strokeDash=[4, 3]).encode(x="x:Q")
-        g3.altair_chart((curva + cero_v).properties(height=300), width="stretch")
+        g4.altair_chart(ich, width="stretch")
+        g4.caption("Correlación de rangos entre cada variable sorteada y el VAN (1 = la explica totalmente).")
 
-        # Abanico del flujo acumulado
-        acu = mc["acumulado"][:, :T_VIS]
-        q = np.percentile(acu, [5, 25, 50, 75, 95], axis=0)
-        anios_txt = [str(a) for a in ANIOS_VIS[:acu.shape[1]]]
-        fan = pd.DataFrame({"Año": anios_txt, "P5": q[0], "P25": q[1], "P50": q[2], "P75": q[3], "P95": q[4],
-                            "Caso base": R["acumulado"][0, :acu.shape[1]] / 1e6})
-        bf = alt.Chart(fan).encode(x=alt.X("Año:N", title=None, axis=alt.Axis(labelAngle=-45)))
-        tt = ["Año"] + [alt.Tooltip(c + ":Q", format=",.0f") for c in ("P5", "P25", "P50", "P75", "P95", "Caso base")]
-        banda90 = bf.mark_area(color=AZUL_CLARO, opacity=0.8).encode(
-            y=alt.Y("P5:Q", title="$ M", axis=alt.Axis(format=",.0f")), y2="P95:Q", tooltip=tt)
-        banda50 = bf.mark_area(color=AZUL_MEDIO, opacity=0.8).encode(y="P25:Q", y2="P75:Q", tooltip=tt)
-        med = bf.mark_line(color=AZUL, strokeWidth=2).encode(y="P50:Q", tooltip=tt)
-        basel = bf.mark_line(color=GRIS, strokeWidth=2, strokeDash=[4, 3]).encode(y="Caso base:Q", tooltip=tt)
-        g4.altair_chart((banda90 + banda50 + med + basel).properties(
-            height=300, title="Flujo acumulado ($ M): rango de escenarios"), width="stretch")
-        g4.caption("Línea azul: mediana · banda oscura: P25–P75 · banda clara: P5–P95 · línea gris punteada: caso base")
+    def pct_tabla(col, esc_):
+        v = S[col].replace([np.inf, -np.inf], np.nan).dropna() * esc_
+        return {f"P{p}": np.percentile(v, p) for p in (5, 10, 25, 50, 75, 90, 95)} if len(v) else {}
 
-        # Importancia de cada variable
-        E = mc["entradas"]
-        if not E.empty:
-            vv = S["VAN ($ M)"]
-            imp = pd.DataFrame({
-                "Variable": E.columns,
-                "Correlación con el VAN": [E[c].rank().corr(vv.rank()) for c in E.columns]})
-            imp = imp.dropna().sort_values("Correlación con el VAN", key=np.abs, ascending=False)
-            imp["Efecto"] = np.where(imp["Correlación con el VAN"] >= 0, "Sube el VAN", "Baja el VAN")
-            ich = (
-                alt.Chart(imp, title="¿Qué variable explica más la incertidumbre del VAN? (correlación de rangos)")
-                .mark_bar(cornerRadius=2)
-                .encode(y=alt.Y("Variable:N", sort=list(imp["Variable"]), title=None,
-                                axis=alt.Axis(labelLimit=360)),
-                        x=alt.X("Correlación con el VAN:Q", scale=alt.Scale(domain=[-1, 1]),
-                                axis=alt.Axis(format=".1f")),
-                        color=alt.Color("Efecto:N", scale=alt.Scale(domain=["Sube el VAN", "Baja el VAN"],
-                                                                     range=[AZUL, ROJO]),
-                                        legend=alt.Legend(orient="bottom", title=None)),
-                        tooltip=["Variable", alt.Tooltip("Correlación con el VAN:Q", format=".2f")])
-                .properties(height=alt.Step(38))
-            )
-            st.altair_chart(ich, width="stretch")
+    resumen = pd.DataFrame({
+        "TIR": {k: fmt_pct(v / 100) for k, v in pct_tabla("TIR", 100).items()},
+        "TIR modificada": {k: fmt_pct(v / 100) for k, v in pct_tabla("TIR modificada", 100).items()},
+        "VAN": {k: fmt_val(v, "VAN") for k, v in pct_tabla("VAN ($ M)", 1).items()},
+        "VAN/VAE": {k: fmt_pct(v / 100) for k, v in pct_tabla("VAN/VAE", 100).items()},
+    })
+    resumen.loc["Media"] = [fmt_pct(S["TIR"].mean()), fmt_pct(S["TIR modificada"].mean()),
+                            fmt_val(S["VAN ($ M)"].mean(), "VAN"), fmt_pct(S["VAN/VAE"].mean())]
+    resumen.loc["Caso base"] = [fmt_pct(b["tir"]), fmt_pct(b["tirm"]), fmt_m(b["van"]), fmt_pct(b["van_vae"])]
+    st.markdown("**Percentiles de los resultados**")
+    st.dataframe(resumen, width="stretch")
 
-        # Tabla de percentiles
-        resumen = pd.DataFrame({
-            "TIR": {k: fmt_pct(v) for k, v in percentiles(S["TIR"]).items()},
-            "TIR modificada": {k: fmt_pct(v) for k, v in percentiles(S["TIR modificada"]).items()},
-            "VAN": {k: fmt_m(v * 1e6) for k, v in percentiles(S["VAN ($ M)"]).items()},
-            "VAN/VAE": {k: fmt_pct(v) for k, v in percentiles(S["VAN/VAE"]).items()},
-        })
-        resumen.loc["Media"] = [fmt_pct(S["TIR"].mean()), fmt_pct(S["TIR modificada"].mean()),
-                                fmt_m(S["VAN ($ M)"].mean() * 1e6), fmt_pct(S["VAN/VAE"].mean())]
-        resumen.loc["Caso base"] = [fmt_pct(b["tir"]), fmt_pct(b["tirm"]), fmt_m(b["van"]), fmt_pct(b["van_vae"])]
-        st.markdown("**Percentiles de los resultados**")
-        st.dataframe(resumen, width="stretch")
-        if S["TIR"].isna().any():
-            st.caption(f"En {fmt_pct(S['TIR'].isna().mean(), 1)} de los escenarios la TIR no está definida "
-                       "(el flujo no cambia de signo) y se excluye de sus estadísticas.")
-
-        if "mc_excel" not in st.session_state:
-            res_num = pd.DataFrame({c: percentiles(S[c]) for c in S.columns}).T
-            res_num["Media"] = S.mean()
-            res_num["Caso base"] = [b["tir"], b["tirm"], b["van"] / 1e6, b["van_vae"], b["payback"]]
-            sims = pd.concat([mc["entradas"], S], axis=1)
-            sims.index = pd.RangeIndex(1, len(sims) + 1, name="Escenario")
-            sup = mc["tabla"].drop(columns=["clave"]).set_index("Variable")
-            extra = pd.DataFrame({"Valor": [mc["n"], mc["semilla"], mc["vol"]]},
-                                 index=["Simulaciones", "Semilla", "Volatilidad crecimiento (p.p.)"])
-            st.session_state["mc_excel"] = a_excel({"Resumen": res_num, "Supuestos MC": sup,
-                                                    "Parámetros": extra, "Simulaciones": sims})
-        st.download_button("⬇️ Descargar simulaciones (Excel)", st.session_state["mc_excel"],
-                           file_name="PEF_montecarlo.xlsx")
+    if "mc_excel" not in st.session_state:
+        res_num = S.describe(percentiles=[.05, .1, .25, .5, .75, .9, .95]).T
+        sims = pd.concat([mc["entradas"], S], axis=1)
+        sims.index = pd.RangeIndex(1, len(sims) + 1, name="Escenario")
+        sup = mc["tabla"].drop(columns=["clave"]).set_index("Variable")
+        extra = pd.DataFrame({"Valor": [mc["n"], mc["semilla"], mc["vol"], mc["tarifa"]]},
+                             index=["Simulaciones", "Semilla", "Volatilidad crecimiento (p.p.)", "Tarifa"])
+        st.session_state["mc_excel"] = a_excel({"Resumen": res_num, "Supuestos MC": sup,
+                                                "Parámetros": extra, "Simulaciones": sims})
+    st.download_button("⬇️ Descargar simulaciones (Excel)", st.session_state["mc_excel"],
+                       file_name="PEF_montecarlo.xlsx")
 
 st.divider()
 st.caption("Modelo replicado del Excel PEF_011_12 · Montos en pesos nominales con IVA · "
