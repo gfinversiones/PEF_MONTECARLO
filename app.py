@@ -319,6 +319,9 @@ def pie_de_pagina():
 # ----------------------------------------------------------------------------
 tab_flujo, tab_tabla, tab_tornado, tab_mc = st.tabs(
     ["📈 Flujo de fondos", "📋 Tabla anual", "🌪️ Sensibilidad (tornado)", "🎲 Monte Carlo"])
+# El pie va en un contenedor creado después de las pestañas: queda debajo de ellas y se ve en todas
+with st.container():
+    pie_de_pagina()
 
 with tab_flujo:
     st.altair_chart(grafico_flujo(), width="stretch")
@@ -770,7 +773,6 @@ with tab_mc:
     mc = st.session_state.get("mc")
     if mc is None:
         st.info("Configurá las variables y presioná **Correr simulación**.")
-        pie_de_pagina()
         st.stop()
     if mc["firma"] != firma_base():
         st.warning("Cambiaste supuestos en la barra lateral después de simular. "
@@ -925,5 +927,3 @@ with tab_mc:
     if mc["n"] > FILAS_EXCEL:
         st.caption(f"El Excel trae el resumen de los {_ar(mc['n'])} escenarios y el detalle de los primeros "
                    f"{_ar(FILAS_EXCEL)} (un archivo con todos sería demasiado pesado para abrir).")
-
-pie_de_pagina()
