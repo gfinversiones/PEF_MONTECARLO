@@ -122,16 +122,11 @@ def cambios_desde_sesion() -> dict:
 # Inicialización
 # ----------------------------------------------------------------------------
 st.sidebar.title("Supuestos")
-subido = st.sidebar.file_uploader("Excel del modelo (opcional)", type=["xlsx"],
-                                  help="Si no subís nada se usa el Excel del repositorio.")
-if subido is not None:
-    datos, nombre = subido.getvalue(), subido.name
-else:
-    base = bytes_excel_defecto()
-    if base is None:
-        st.error(f"No encontré el Excel. Subilo desde la barra lateral o agregá {EXCEL_DEFECTO} al repositorio.")
-        st.stop()
-    datos, nombre = base
+base = bytes_excel_defecto()
+if base is None:
+    st.error(f"No encontré el Excel del modelo. Agregá {EXCEL_DEFECTO} al repositorio, en la misma carpeta que app.py.")
+    st.stop()
+datos, nombre = base
 
 firma_excel = hashlib.md5(datos).hexdigest()
 try:
@@ -148,8 +143,12 @@ if st.session_state.get("_firma_excel") != firma_excel:
 if "_tarifa_pendiente" in st.session_state:
     st.session_state["s_tarifa"] = st.session_state.pop("_tarifa_pendiente")
 
-st.sidebar.caption(f"Valores iniciales tomados de **{nombre}**. Cambialos para ver sensibilidades.")
-if st.sidebar.button("↺ Restaurar valores del Excel", width="stretch"):
+_plazo = 20 if P.escenario_plazo == 2 else 15
+_a0 = P.anio_inicio
+st.sidebar.caption(
+    f"Concesión: {_plazo} años ({_a0}–{_a0 + _plazo - 1}). Las sensibilidades se aplican desde {_a0}. "
+    f"{_a0} es año de obra: los peajes (tarifa y UTEQUIS) arrancan en {_a0 + 1}.")
+if st.sidebar.button("Volver al caso base", width="stretch"):
     cargar_en_sesion(P)
     st.rerun()
 
